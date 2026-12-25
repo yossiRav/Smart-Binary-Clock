@@ -2,15 +2,23 @@
 #include <time.h>
 #include <Wire.h>
 #include <RTClib.h>
+#include <sys/time.h>
+#include <esp_sntp.h>
 
 // --- Network Settings ---
-// Note: It is recommended to move these to a secrets.h file before pushing to GitHub
-const char* ssid     = "";// enter your wifi
-const char* password = ""// enter password
+// Credentials live in secrets.h (not committed). Create it with:
+//   #define WIFI_SSID     "your-2.4GHz-network"
+//   #define WIFI_PASSWORD "your-password"
+// Note: the ESP32 supports 2.4 GHz networks only.
+#include "secrets.h"
+const char* ssid     = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
 
-// --- Time Settings for Israel (GMT+2) ---
-const long  gmtOffset_sec = 7200;      
-const int   daylightOffset_sec = 0;     // Set to 3600 during Daylight Saving Time (Summer)
+// --- Time Settings for Israel ---
+// POSIX TZ string: IST (UTC+2) / IDT (UTC+3), switches automatically.
+// DST starts the Friday before the last Sunday of March at 02:00,
+// ends the last Sunday of October at 02:00.
+const char* timeZone  = "IST-2IDT,M3.4.4/26,M10.5.0";
 const char* ntpServer = "pool.ntp.org";
 
 // --- Pin Definitions (74HC595 Shift Registers) ---
@@ -22,7 +30,10 @@ const int CLOCK_PIN = 14; // SHCP
 RTC_DS3231 rtc;
 bool rtcFound = false;
 unsigned long lastSyncMillis = 0;
-const unsigned long SYNC_INTERVAL = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
+const unsigned long SYNC_INTERVAL  = 24UL * 60 * 60 * 1000; // 24 hours after a successful sync
+const unsigned long RETRY_INTERVAL = 60UL * 60 * 1000;      // 1 hour after a failed sync
+const unsigned long NTP_TIMEOUT_MS = 30UL * 1000;           // wait up to 30 s for the NTP reply
+unsigned long nextSyncDelay = SYNC_INTERVAL;
 
 void setup() {
   Serial.begin(115200);
@@ -43,13 +54,20 @@ void setup() {
     Serial.println("RTC initialized successfully.");
   }
 
+  // Apply time zone before anything else so RTC fallback uses local time correctly
+  setenv("TZ", timeZone, 1);
+  tzset();
+
+  // Load time from RTC first, so the clock shows the time even without Wi-Fi
+  if (rtcFound) setSystemTimeFromRTC();
+
   // Initial synchronization with NTP server
   syncTimeWithNTP();
 }
 
 void loop() {
   // Check if 24 hours have passed for a re-sync
-  if (millis() - lastSyncMillis >= SYNC_INTERVAL) {
+  if (millis() - lastSyncMillis >= nextSyncDelay) {
     Serial.println("Scheduled daily sync...");
     syncTimeWithNTP();
   }
@@ -106,12 +124,24 @@ void syncTimeWithNTP() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nWiFi Connected. Syncing time...");
-    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-    
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    configTzTime(timeZone, ntpServer);
+
+    // Wait for a real NTP reply (not just any valid system time, which may come from the RTC)
+    // Note: reading COMPLETED resets the status, so read it once per loop and keep the result
+    bool synced = false;
+    unsigned long start = millis();
+    while (!synced && millis() - start < NTP_TIMEOUT_MS) {
+      synced = (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED);
+      if (!synced) delay(200);
+    }
+
     struct tm ti;
-    if (getLocalTime(&ti)) {
-      lastSyncMillis = millis(); // Update last successful sync timestamp
-      Serial.println("Time synced successfully!");
+    if (synced && getLocalTime(&ti)) {
+      lastSyncMillis = millis();
+      nextSyncDelay = SYNC_INTERVAL;
+      Serial.printf("Time synced successfully! %02d:%02d:%02d (%s)\n",
+                    ti.tm_hour, ti.tm_min, ti.tm_sec, ti.tm_isdst > 0 ? "summer time" : "winter time");
       
       // Update RTC hardware backup if available
       if (rtcFound) {
@@ -119,12 +149,40 @@ void syncTimeWithNTP() {
                             ti.tm_hour, ti.tm_min, ti.tm_sec));
         Serial.println("RTC backup updated.");
       }
+    } else {
+      Serial.println("NTP did not answer. Keeping current time, retrying in 1 hour.");
+      lastSyncMillis = millis();
+      nextSyncDelay = RETRY_INTERVAL;
     }
     
     // Disconnect and turn off WiFi to save power and reduce electronic noise
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF); 
   } else {
-    Serial.println("\nWiFi failed. Using internal clock or RTC.");
+    Serial.println("\nWiFi failed. Using internal clock or RTC. Retrying in 1 hour.");
+    lastSyncMillis = millis();
+    nextSyncDelay = RETRY_INTERVAL;
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
   }
+}
+
+// Set the ESP32 system clock from the DS3231 (which stores local time)
+void setSystemTimeFromRTC() {
+  if (rtc.lostPower()) {
+    Serial.println("RTC lost power - its time is not valid yet.");
+    return;
+  }
+  DateTime now = rtc.now();
+  struct tm t = {};
+  t.tm_year  = now.year() - 1900;
+  t.tm_mon   = now.month() - 1;
+  t.tm_mday  = now.day();
+  t.tm_hour  = now.hour();
+  t.tm_min   = now.minute();
+  t.tm_sec   = now.second();
+  t.tm_isdst = -1; // let the TZ rules decide
+  struct timeval tv = { mktime(&t), 0 };
+  settimeofday(&tv, nullptr);
+  Serial.printf("System time set from RTC: %02d:%02d:%02d\n", t.tm_hour, t.tm_min, t.tm_sec);
 }
