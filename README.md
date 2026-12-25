@@ -38,5 +38,19 @@ Connect the Shift Registers to the ESP32 as defined in the code:
 * **LATCH_PIN:** GPIO 27
 * **CLOCK_PIN:** GPIO 14
 
+## Wi-Fi Setup
+Create a `secrets.h` file next to the sketch (it is excluded from git):
+```cpp
+#pragma once
+#define WIFI_SSID     "your-network"
+#define WIFI_PASSWORD "your-password"
+```
+Note: the ESP32 supports **2.4 GHz** networks only.
+
+## Time Keeping
+* Israel time zone with automatic daylight saving time (IST/IDT).
+* On boot, time is loaded from the DS3231 RTC, so the clock works without Wi-Fi.
+* NTP sync waits up to 30 s for a reply; on success it updates the RTC and re-syncs every 24 hours, on failure it retries every hour.
+
 ## License
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
